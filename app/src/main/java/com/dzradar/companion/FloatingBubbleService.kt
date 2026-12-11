@@ -291,7 +291,10 @@ class FloatingBubbleService : Service() {
         }
     }
 
-    private fun exitStandbyAndExpand(data: RadarOrderState? = null) {
+    @Volatile private var lastAlertSoundKey: String = ""
+    @Volatile private var lastAlertSoundAtMs: Long = 0L
+
+    private fun exitStandbyAndExpand(data: RadarOrderState? = null, playAlert: Boolean = true) {
         val prefs = getSharedPreferences("dz_radar_prefs", Context.MODE_PRIVATE)
         isOverlayInStandby = false
         prefs.edit().putBoolean("is_overlay_in_standby", false).apply()
@@ -320,7 +323,10 @@ class FloatingBubbleService : Service() {
                     fireCustomerOrderNotification(data)
                 }
                 overlayView?.requestLayout()
-                playStationTransitionAlert()
+                if (playAlert) {
+                    val key = if (data != null && data.trackingToken.isNotBlank()) data.trackingToken + ":" + data.station else ""
+                    playStationTransitionAlert(key)
+                }
                 overlayView?.toggleCard(true)
                 handler.removeCallbacks(autoCollapseRunnable)
                 if (radarMode != "merchant") {
@@ -424,7 +430,7 @@ class FloatingBubbleService : Service() {
         } else null
 
         if (shouldExpand) {
-            exitStandbyAndExpand(instantFcmState)
+            exitStandbyAndExpand(instantFcmState, playAlert = instantFcmState != null)
         } else if (isBootStandby || prefs.getBoolean("is_overlay_in_standby", false)) {
             enterStandbyMode()
         }
@@ -476,7 +482,20 @@ class FloatingBubbleService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun playStationTransitionAlert() {
+    private fun playStationTransitionAlert(alertKey: String = "") {
+        val nowMs = System.currentTimeMillis()
+        if (alertKey.isNotBlank()) {
+            if (alertKey == lastAlertSoundKey && (nowMs - lastAlertSoundAtMs) < 15_000L) {
+                return
+            }
+            lastAlertSoundKey = alertKey
+            lastAlertSoundAtMs = nowMs
+        } else {
+            if ((nowMs - lastAlertSoundAtMs) < 3_000L) {
+                return
+            }
+            lastAlertSoundAtMs = nowMs
+        }
         val toneIdx = getSharedPreferences("dz_radar_prefs", Context.MODE_PRIVATE).getInt("customer_tone_idx", 0)
         try {
             val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
@@ -611,7 +630,7 @@ class FloatingBubbleService : Service() {
                                 }
 
                                 if (forcePopup) {
-                                exitStandbyAndExpand()
+                                exitStandbyAndExpand(playAlert = false)
                             }
                             val tokenChanged = trackingToken.isNotBlank() &&
                                 trackingToken != "latest" &&
