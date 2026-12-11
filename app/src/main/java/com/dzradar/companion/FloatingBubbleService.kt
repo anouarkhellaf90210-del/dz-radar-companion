@@ -73,8 +73,22 @@ class FloatingBubbleService : Service() {
         }
     }
 
-    @Volatile private var lastScreenWakeFetchMs: Long = 0L
+    @Volatile private var lastLoopbackSyncedToken: String = ""
     @Volatile private var consecutiveNullFetches: Int = 0
+
+    private val terminalShutdownRunnable = Runnable {
+        if (lastKnownStation >= 4) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+            } catch (_: Exception) {}
+            stopSelf()
+        }
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -83,20 +97,6 @@ class FloatingBubbleService : Service() {
                 try { realtimeClient.stop() } catch (_: Exception) {}
             } else if (intent?.action == Intent.ACTION_SCREEN_ON || intent?.action == Intent.ACTION_USER_PRESENT) {
                 isScreenOn = true
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastScreenWakeFetchMs >= 15000L) {
-                    lastScreenWakeFetchMs = nowMs
-                    triggerFetch()
-                }
-            }
-        }
-    }
-
-    private val pollingRunnable = object : Runnable {
-        override fun run() {
-            if (isRunning) {
-                triggerFetch()
-                handler.postDelayed(this, if (realtimeClient.isConnected) 600000L else 300000L)
             }
         }
     }
@@ -429,9 +429,18 @@ class FloatingBubbleService : Service() {
             enterStandbyMode()
         }
 
-        /* FCM_RESYNC_ON_TOKEN */
-        DzFcmMessagingService.syncCurrentToken(this)
-        triggerFetch(forceExpandOnFirstLoad = shouldExpand)
+        if (instantFcmState != null) {
+            if (fcmStation >= 4) {
+                handler.removeCallbacks(terminalShutdownRunnable)
+                handler.postDelayed(terminalShutdownRunnable, 30000L)
+            } else {
+                handler.removeCallbacks(terminalShutdownRunnable)
+            }
+        } else {
+            handler.removeCallbacks(terminalShutdownRunnable)
+            DzFcmMessagingService.syncCurrentToken(this)
+            triggerFetch(forceExpandOnFirstLoad = shouldExpand)
+        }
         return START_NOT_STICKY
     }
 
@@ -602,10 +611,21 @@ class FloatingBubbleService : Service() {
                                 }
 
                                 if (forcePopup) {
-                                    exitStandbyAndExpand()
-                                }
+                                exitStandbyAndExpand()
+                            }
+                            val tokenChanged = trackingToken.isNotBlank() &&
+                                trackingToken != "latest" &&
+                                trackingToken != "SENTINEL-IDLE" &&
+                                trackingToken != "DEMO-TRACK-DZ" &&
+                                trackingToken != lastLoopbackSyncedToken
+                            if (tokenChanged) {
+                                lastLoopbackSyncedToken = trackingToken
+                                handler.removeCallbacks(terminalShutdownRunnable)
+                            }
+                            if (tokenChanged || forcePopup) {
                                 DzFcmMessagingService.syncCurrentToken(this)
                                 triggerFetch(forceExpandOnFirstLoad = forcePopup)
+                            }
                             }
 
                             val writer = OutputStreamWriter(client.getOutputStream(), "UTF-8")
@@ -757,7 +777,6 @@ class FloatingBubbleService : Service() {
                     initialY = params.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
-                    triggerFetch()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -787,6 +806,9 @@ class FloatingBubbleService : Service() {
                         playMicroTapHaptic()
                         val isOpen = overlayView?.isCardOpen() ?: false
                         overlayView?.toggleCard(!isOpen)
+                        if (!isOpen) {
+                            triggerFetch()
+                        }
                     }
                     true
                 }
@@ -812,7 +834,6 @@ class FloatingBubbleService : Service() {
         registerReceiver(screenReceiver, filter)
 
         startLocalLoopbackBridge()
-        handler.post(pollingRunnable)
 
         // Item 6: Redundant 180s backgroundScheduler removed; pollingRunnable handles fallback.
     }
@@ -893,7 +914,7 @@ class FloatingBubbleService : Service() {
 
                     lastKnownStation = data.station
                     lastKnownStatusTitle = data.statusTitle
-                    if (trackingToken.isNotBlank() && trackingToken != "latest") { DzFcmMessagingService.syncCurrentToken(this@FloatingBubbleService) }
+                    if ((isNewOrder || savedResolvedToken != trackingToken) && trackingToken.isNotBlank() && trackingToken != "latest") { DzFcmMessagingService.syncCurrentToken(this@FloatingBubbleService) }
 
                     prefs.edit()
                         .putString("last_token", trackingToken)
@@ -905,8 +926,11 @@ class FloatingBubbleService : Service() {
                     if (data.station >= 4) {
                         prefs.edit().putBoolean("is_order_terminal", true).apply()
                         try { realtimeClient.stop() } catch (_: Exception) {}
+                        handler.removeCallbacks(terminalShutdownRunnable)
+                        handler.postDelayed(terminalShutdownRunnable, 30000L)
                     } else {
                         prefs.edit().putBoolean("is_order_terminal", false).apply()
+                        handler.removeCallbacks(terminalShutdownRunnable)
                     }
                     if (isEmergenceNeeded) {
                         exitStandbyAndExpand(data)
@@ -931,7 +955,7 @@ class FloatingBubbleService : Service() {
                 wakeLock?.release()
             }
         } catch (_: Exception) {}
-        handler.removeCallbacks(pollingRunnable)
+        handler.removeCallbacks(terminalShutdownRunnable)
         handler.removeCallbacks(autoCollapseRunnable)
         try {
             unregisterReceiver(screenReceiver)

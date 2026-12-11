@@ -34,6 +34,7 @@ class DzFcmMessagingService : FirebaseMessagingService() {
                 if (trackingToken.isNotBlank()) putExtra("token", trackingToken)
                 if (storeSlug.isNotBlank()) putExtra("merchant_slug", storeSlug)
                 putExtra("expand", true)
+                putExtra("from_fcm", true)
                 putExtra("fcm_station", data["station"]?.toIntOrNull() ?: 0)
                 putExtra("fcm_status_title", data["status_title"] ?: "")
                 putExtra("fcm_status_subtitle", data["status_subtitle"] ?: "")
@@ -63,11 +64,22 @@ class DzFcmMessagingService : FirebaseMessagingService() {
                 try {
                     val prefs = context.getSharedPreferences("dz_radar_prefs", Context.MODE_PRIVATE)
                     val mode = prefs.getString("radar_mode", "customer") ?: "customer"
+                    val resolvedRole = if (mode == "merchant") "merchant" else "customer"
                     val slug = prefs.getString("merchant_slug", "latest") ?: "latest"
-                    val trackTok = prefs.getString("last_token", "") ?: ""
+                    val trackTok = (prefs.getString("last_token", "") ?: "").trim()
+                    if (resolvedRole == "customer" && (trackTok.isBlank() || trackTok == "latest" || trackTok == "SENTINEL-IDLE" || trackTok == "DEMO-TRACK-DZ")) {
+                        return@Thread
+                    }
+                    val sig = "$resolvedRole|$slug|$trackTok|$fcmToken"
+                    val lastSig = prefs.getString("fcm_last_synced_sig", "") ?: ""
+                    val lastAt = prefs.getLong("fcm_last_synced_at", 0L)
+                    val nowMs = System.currentTimeMillis()
+                    if (sig == lastSig && (nowMs - lastAt) < 86400000L) {
+                        return@Thread
+                    }
                     val payload = JSONObject().apply {
                         put("device_token", fcmToken)
-                        put("role", if (mode == "merchant") "merchant" else "customer")
+                        put("role", resolvedRole)
                         put("store_slug", slug)
                         put("tracking_token", trackTok)
                     }
@@ -79,8 +91,14 @@ class DzFcmMessagingService : FirebaseMessagingService() {
                         setRequestProperty("Content-Type", "application/json")
                     }
                     OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
-                    conn.responseCode
+                    val code = conn.responseCode
                     conn.disconnect()
+                    if (code in 200..299) {
+                        prefs.edit()
+                            .putString("fcm_last_synced_sig", sig)
+                            .putLong("fcm_last_synced_at", nowMs)
+                            .apply()
+                    }
                 } catch (_: Exception) {}
             }.start()
         }
